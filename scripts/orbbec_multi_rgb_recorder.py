@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -24,6 +26,7 @@ DEFAULT_SDK_ROOT = (
     / "python3.9"
 )
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "multi_rgb_recordings"
+DEFAULT_RGBD_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "rgbd_recordings"
 INVALID_FILENAME_CHARS = '<>:"/\\|?*'
 
 
@@ -63,6 +66,16 @@ def utc_iso_from_epoch(epoch_sec: float, timespec: str = "milliseconds") -> str:
 
 def local_stamp_from_epoch(epoch_sec: float) -> str:
     return datetime.fromtimestamp(epoch_sec).strftime("%Y%m%d_%H%M%S_%f")[:19]
+
+
+def parse_resolution(value: str | None) -> tuple[int, int]:
+    text = str(value or "").strip().lower()
+    if text in ("", "auto", "0", "0x0"):
+        return 0, 0
+    match = re.fullmatch(r"(\d+)\s*[x*]\s*(\d+)", text)
+    if not match:
+        raise ValueError(f"Invalid resolution: {value!r}. Expected auto or WIDTHxHEIGHT.")
+    return int(match.group(1)), int(match.group(2))
 
 
 def jsonable(value: Any) -> Any:
@@ -149,6 +162,39 @@ def color_frame_to_bgr(frame: Any, ob: Any, width: int, height: int) -> Any:
     return bgr
 
 
+def depth_frame_to_uint16(frame: Any) -> Any:
+    import numpy as np
+
+    width = frame.width()
+    height = frame.height()
+    data = np.asarray(frame.data(), dtype=np.uint8)
+    data = np.resize(data, (height, width, 2))
+    low = data[:, :, 0].astype(np.uint16)
+    high = data[:, :, 1].astype(np.uint16)
+    depth = low | (high << 8)
+    value_scale = float(frame.getValueScale())
+    if value_scale != 1.0:
+        depth = (depth.astype(np.float32) * value_scale).clip(0, 65535).astype(np.uint16)
+    return depth
+
+
+def depth_to_preview_bgr(depth_mm: Any, max_depth_mm: int = 5000) -> Any:
+    import cv2
+    import numpy as np
+
+    depth = np.asarray(depth_mm, dtype=np.uint16)
+    valid = depth > 0
+    scaled = np.zeros(depth.shape, dtype=np.uint8)
+    if valid.any():
+        limit = max(1, int(max_depth_mm))
+        values = np.clip(depth[valid].astype(np.float32), 0, limit)
+        scaled[valid] = (255 - (values / limit * 255)).astype(np.uint8)
+    cmap = getattr(cv2, "COLORMAP_TURBO", cv2.COLORMAP_JET)
+    preview = cv2.applyColorMap(scaled, cmap)
+    preview[~valid] = (0, 0, 0)
+    return preview
+
+
 @dataclass(frozen=True)
 class ColorProfile:
     profile_index: int
@@ -190,6 +236,12 @@ class RecorderConfig:
     save_images: bool
     exposure: int | None
     gain: int | None
+    enable_depth: bool = False
+    depth_width: int = 0
+    depth_height: int = 0
+    depth_queue_size: int = 120
+    save_depth_preview_video: bool = True
+    depth_preview_max_mm: int = 5000
 
 
 def device_info_from_list(device_list: Any, index: int) -> DeviceInfo:
@@ -273,6 +325,50 @@ def select_profile(profiles: list[ColorProfile], cfg: RecorderConfig) -> ColorPr
     return sorted(candidates, key=lambda p: (format_priority(p.format_name), -(p.width * p.height)))[0]
 
 
+def select_depth_stream_profile(
+    profile_list: Any,
+    ob: Any,
+    target_fps: int,
+    target_width: int = 0,
+    target_height: int = 0,
+) -> Any:
+    candidates: list[Any] = []
+    for index in range(profile_list.count()):
+        try:
+            stream = profile_list.getProfile(index).toConcreteStreamProfile(ob.OB_PY_STREAM_VIDEO)
+            candidates.append(stream)
+        except Exception:
+            continue
+    if not candidates:
+        raise RuntimeError("No depth stream profiles available.")
+
+    target = int(target_fps) if target_fps > 0 else 30
+    requested_resolution = target_width > 0 and target_height > 0
+    if requested_resolution:
+        matches = [stream for stream in candidates if int(stream.width()) == target_width and int(stream.height()) == target_height]
+        if not matches:
+            available = "\n".join(
+                f"  - {int(stream.width())}x{int(stream.height())} @ {int(stream.fps())} FPS "
+                f"{format_name(stream.format(), ob)}"
+                for stream in sorted(candidates, key=lambda item: (int(item.width()) * int(item.height()), int(item.fps())))
+            )
+            raise RuntimeError(
+                f"No depth profile for requested resolution {target_width}x{target_height}.\n"
+                f"Available depth profiles:\n{available}"
+            )
+        candidates = matches
+
+    def score(stream: Any) -> tuple[int, int, int, int]:
+        fps = int(stream.fps())
+        area = int(stream.width()) * int(stream.height())
+        exact_fps = 0 if fps == target else 1
+        fps_distance = abs(fps - target)
+        area_score = 0 if requested_resolution else area
+        return (exact_fps, fps_distance, area_score, enum_value(stream.format()))
+
+    return sorted(candidates, key=score)[0]
+
+
 class MultiCameraRecorder(threading.Thread):
     def __init__(
         self,
@@ -305,19 +401,34 @@ class MultiCameraRecorder(threading.Thread):
         self.video_path = session_dir / f"{base}.mp4"
         self.metadata_path = session_dir / f"{base}.json"
         self.image_dir = session_dir / f"{camera_part}_frames"
+        self.depth_dir = session_dir / f"{camera_part}_depth_png"
+        self.depth_csv_path = session_dir / f"{camera_part}_depth_frames.csv"
+        self.depth_preview_video_path = session_dir / f"{camera_part}_depth_preview_{cfg.record_fps}fps.mp4"
 
         self.pipe = None
         self.writer = None
         self.camera_param: dict[str, Any] | None = None
+        self.depth_profile: dict[str, Any] | None = None
         self.latest_bgr: Any = None
         self.latest_source_host_epoch = 0.0
         self.latest_source_monotonic = 0.0
         self.latest_device_ts_us: int | None = None
         self.latest_source_seq = 0
+        self.latest_depth: Any = None
+        self.latest_depth_host_epoch = 0.0
+        self.latest_depth_monotonic = 0.0
+        self.latest_depth_device_ts_us: int | None = None
+        self.latest_depth_seq = 0
+        self.latest_depth_value_scale = 1.0
+        self.latest_depth_min_mm = 0
+        self.latest_depth_max_mm = 0
+        self.latest_depth_valid_ratio = 0.0
         self.latest_jpeg: bytes | None = None
         self.latest_cond = threading.Condition()
         self.last_preview_encode_ts = 0.0
         self.last_metadata_write_ts = 0.0
+        self.depth_queue: queue.Queue | None = None
+        self.depth_writer_thread: threading.Thread | None = None
 
         self._preview_thread: threading.Thread | None = None
         self._preview_bgr: Any = None
@@ -329,6 +440,15 @@ class MultiCameraRecorder(threading.Thread):
         self.placeholder_frames = 0
         self.frame_records: list[dict[str, Any]] = []
         self.source_frame_times: list[float] = []
+        self.depth_source_frames = 0
+        self.depth_saved_frames = 0
+        self.depth_placeholder_frames = 0
+        self.depth_queue_drops = 0
+        self.depth_write_errors = 0
+        self.depth_preview_frames = 0
+        self.depth_preview_errors = 0
+        self.depth_records: list[dict[str, Any]] = []
+        self.timeline_frame_offset: int | None = None
 
     @staticmethod
     def _create_video_writer(path: str, fps: int, size: tuple[int, int]) -> Any:
@@ -346,11 +466,126 @@ class MultiCameraRecorder(threading.Thread):
 
         if self.cfg.save_images:
             self.image_dir.mkdir(parents=True, exist_ok=True)
+        if self.cfg.enable_depth:
+            self.depth_dir.mkdir(parents=True, exist_ok=True)
+            self.depth_queue = queue.Queue(maxsize=max(1, int(self.cfg.depth_queue_size)))
+            self.depth_writer_thread = threading.Thread(target=self._depth_writer_loop, daemon=True)
+            self.depth_writer_thread.start()
         self.writer = self._create_video_writer(
             str(self.video_path),
             self.cfg.record_fps,
             (self.profile.width, self.profile.height),
         )
+
+    def _depth_writer_loop(self) -> None:
+        import cv2
+
+        preview_writer = None
+        fieldnames = [
+            "frame_index",
+            "timeline_frame_index",
+            "timeline_offset_frames",
+            "depth_file",
+            "video_pts_sec",
+            "planned_host_epoch",
+            "planned_host_utc",
+            "emit_host_epoch",
+            "emit_host_utc",
+            "source_host_epoch",
+            "source_host_utc",
+            "source_monotonic_sec",
+            "device_timestamp_us",
+            "depth_source_seq",
+            "duplicated",
+            "placeholder",
+            "depth_width",
+            "depth_height",
+            "depth_value_scale",
+            "min_depth_mm",
+            "max_depth_mm",
+            "valid_pixel_ratio",
+            "queue_size_after_get",
+            "write_start_epoch",
+            "write_end_epoch",
+            "write_latency_ms",
+            "write_ok",
+            "error",
+        ]
+        try:
+            with self.depth_csv_path.open("w", newline="", encoding="utf-8") as csv_file:
+                writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+                writer.writeheader()
+                while True:
+                    item = self.depth_queue.get() if self.depth_queue is not None else None
+                    if item is None:
+                        break
+                    record = dict(item["record"])
+                    depth = item["depth"]
+                    write_start = time.time()
+                    error = ""
+                    ok = False
+                    preview_ok = False
+                    try:
+                        ok = bool(cv2.imwrite(str(item["path"]), depth))
+                        if not ok:
+                            error = "cv2.imwrite returned false"
+                    except Exception as exc:
+                        error = str(exc)
+                        ok = False
+                    if self.cfg.save_depth_preview_video:
+                        try:
+                            preview = depth_to_preview_bgr(depth, self.cfg.depth_preview_max_mm)
+                            if preview_writer is None:
+                                preview_writer = self._create_video_writer(
+                                    str(self.depth_preview_video_path),
+                                    self.cfg.record_fps,
+                                    (preview.shape[1], preview.shape[0]),
+                                )
+                            preview_writer.write(preview)
+                            preview_ok = True
+                        except Exception as exc:
+                            if error:
+                                error = f"{error}; depth preview: {exc}"
+                            else:
+                                error = f"depth preview: {exc}"
+                    write_end = time.time()
+                    record.update(
+                        {
+                            "queue_size_after_get": self.depth_queue.qsize() if self.depth_queue is not None else 0,
+                            "write_start_epoch": write_start,
+                            "write_end_epoch": write_end,
+                            "write_latency_ms": round((write_end - write_start) * 1000, 3),
+                            "write_ok": ok,
+                            "error": error,
+                        }
+                    )
+                    writer.writerow({key: record.get(key, "") for key in fieldnames})
+                    csv_file.flush()
+                    with self.lock:
+                        self.depth_records.append(record)
+                        if ok:
+                            self.depth_saved_frames += 1
+                        else:
+                            self.depth_write_errors += 1
+                        if self.cfg.save_depth_preview_video:
+                            if preview_ok:
+                                self.depth_preview_frames += 1
+                            else:
+                                self.depth_preview_errors += 1
+                    self.depth_queue.task_done()
+        finally:
+            if preview_writer is not None:
+                preview_writer.release()
+
+    def stop_depth_writer(self) -> None:
+        if self.depth_queue is not None:
+            try:
+                self.depth_queue.put(None, timeout=5)
+            except Exception:
+                pass
+        if self.depth_writer_thread is not None:
+            self.depth_writer_thread.join(timeout=10)
+            self.depth_writer_thread = None
 
     def _fix_exposure(self) -> None:
         import Property
@@ -419,6 +654,35 @@ class MultiCameraRecorder(threading.Thread):
         profiles = self.pipe.getStreamProfileList(ob.OB_PY_SENSOR_COLOR)
         selected = profiles.getProfile(self.profile.profile_index).toConcreteStreamProfile(ob.OB_PY_STREAM_VIDEO)
         config.enableStream(selected)
+        if self.cfg.enable_depth:
+            depth_profiles = self.pipe.getStreamProfileList(ob.OB_PY_SENSOR_DEPTH)
+            depth_stream = select_depth_stream_profile(
+                depth_profiles,
+                ob,
+                self.cfg.record_fps,
+                self.cfg.depth_width,
+                self.cfg.depth_height,
+            )
+            config.enableStream(depth_stream)
+            self.depth_profile = {
+                "width": depth_stream.width(),
+                "height": depth_stream.height(),
+                "fps": depth_stream.fps(),
+                "format_value": enum_value(depth_stream.format()),
+                "format_name": format_name(depth_stream.format(), ob),
+                "requested_width": self.cfg.depth_width,
+                "requested_height": self.cfg.depth_height,
+                "save_format": "uint16_png",
+                "preview_video_path": str(self.depth_preview_video_path) if self.cfg.save_depth_preview_video else None,
+                "preview_video_colormap": "TURBO" if hasattr(__import__("cv2"), "COLORMAP_TURBO") else "JET",
+                "preview_video_max_depth_mm": self.cfg.depth_preview_max_mm,
+                "depth_dir": str(self.depth_dir),
+                "depth_frames_csv": str(self.depth_csv_path),
+            }
+            try:
+                config.setAlignMode(ob.OB_PY_ALIGN_DISABLE)
+            except Exception:
+                pass
         self.pipe.start(config, None)
         self._fix_exposure()
         try:
@@ -476,6 +740,26 @@ class MultiCameraRecorder(threading.Thread):
                                 self.source_frame_times.append(self.latest_source_host_epoch)
                             with self._preview_lock:
                                 self._preview_bgr = bgr
+                    if self.cfg.enable_depth:
+                        depth_frame = frameset.depthFrame()
+                        if depth_frame is not None:
+                            depth_mm = depth_frame_to_uint16(depth_frame)
+                            valid = depth_mm > 0
+                            valid_count = int(valid.sum())
+                            valid_ratio = valid_count / depth_mm.size if depth_mm.size else 0.0
+                            min_depth = int(depth_mm[valid].min()) if valid_count else 0
+                            max_depth = int(depth_mm.max()) if depth_mm.size else 0
+                            with self.lock:
+                                self.latest_depth = depth_mm.copy()
+                                self.latest_depth_host_epoch = time.time()
+                                self.latest_depth_monotonic = time.monotonic()
+                                self.latest_depth_device_ts_us = frame_timestamp_us(depth_frame)
+                                self.latest_depth_seq += 1
+                                self.latest_depth_value_scale = float(depth_frame.getValueScale())
+                                self.latest_depth_min_mm = min_depth
+                                self.latest_depth_max_mm = max_depth
+                                self.latest_depth_valid_ratio = valid_ratio
+                                self.depth_source_frames += 1
 
                 self.write_due_frames(final=False)
 
@@ -484,6 +768,7 @@ class MultiCameraRecorder(threading.Thread):
             self.error = str(exc)
             self.ready_event.set()
         finally:
+            self.stop_depth_writer()
             try:
                 self.write_metadata(final=True)
             except Exception:
@@ -514,6 +799,11 @@ class MultiCameraRecorder(threading.Thread):
             return int(round(elapsed * self.cfg.record_fps))
         return int(elapsed * self.cfg.record_fps)
 
+    def output_target_count(self, timeline_target: int) -> int:
+        if self.timeline_frame_offset is None:
+            self.timeline_frame_offset = max(0, timeline_target - 1)
+        return max(0, timeline_target - self.timeline_frame_offset)
+
     def write_due_frames(self, final: bool) -> None:
         import cv2
         import numpy as np
@@ -523,25 +813,57 @@ class MultiCameraRecorder(threading.Thread):
         now = time.monotonic()
         if now < self.start_monotonic:
             return
-        target = self.target_count(now, final=final)
+        timeline_target = self.target_count(now, final=final)
+        with self.lock:
+            has_rgb = self.latest_bgr is not None
+            has_depth = (not self.cfg.enable_depth) or self.latest_depth is not None
+        if not has_rgb or not has_depth:
+            return
+        target = self.output_target_count(timeline_target)
         while self.recorded_frames < target:
             with self.lock:
                 if self.latest_bgr is None:
-                    bgr = np.zeros((self.profile.height, self.profile.width, 3), dtype=np.uint8)
-                    source_host_epoch = 0.0
-                    source_monotonic = 0.0
-                    device_ts_us = None
-                    source_seq = 0
-                    duplicated = False
-                    placeholder = True
+                    return
+                bgr = self.latest_bgr.copy()
+                source_host_epoch = self.latest_source_host_epoch
+                source_monotonic = self.latest_source_monotonic
+                device_ts_us = self.latest_device_ts_us
+                source_seq = self.latest_source_seq
+                duplicated = bool(self.frame_records and self.frame_records[-1].get("source_seq") == source_seq)
+                placeholder = False
+                if self.cfg.enable_depth:
+                    depth_profile = self.depth_profile or {}
+                    depth_width = int(depth_profile.get("width") or 0)
+                    depth_height = int(depth_profile.get("height") or 0)
+                    if self.latest_depth is None:
+                        return
+                    else:
+                        depth_mm = self.latest_depth.copy()
+                        depth_height, depth_width = depth_mm.shape[:2]
+                        depth_host_epoch = self.latest_depth_host_epoch
+                        depth_monotonic = self.latest_depth_monotonic
+                        depth_device_ts_us = self.latest_depth_device_ts_us
+                        depth_source_seq = self.latest_depth_seq
+                        depth_value_scale = self.latest_depth_value_scale
+                        depth_min_mm = self.latest_depth_min_mm
+                        depth_max_mm = self.latest_depth_max_mm
+                        depth_valid_ratio = self.latest_depth_valid_ratio
+                        depth_duplicated = bool(self.depth_records and self.depth_records[-1].get("depth_source_seq") == depth_source_seq)
+                        depth_placeholder = False
                 else:
-                    bgr = self.latest_bgr.copy()
-                    source_host_epoch = self.latest_source_host_epoch
-                    source_monotonic = self.latest_source_monotonic
-                    device_ts_us = self.latest_device_ts_us
-                    source_seq = self.latest_source_seq
-                    duplicated = bool(self.frame_records and self.frame_records[-1].get("source_seq") == source_seq)
-                    placeholder = False
+                    depth_mm = None
+                    depth_width = 0
+                    depth_height = 0
+                    depth_host_epoch = 0.0
+                    depth_monotonic = 0.0
+                    depth_device_ts_us = None
+                    depth_source_seq = 0
+                    depth_value_scale = 1.0
+                    depth_min_mm = 0
+                    depth_max_mm = 0
+                    depth_valid_ratio = 0.0
+                    depth_duplicated = False
+                    depth_placeholder = False
 
             self.writer.write(bgr)
             if self.cfg.save_images:
@@ -549,10 +871,13 @@ class MultiCameraRecorder(threading.Thread):
                 cv2.imwrite(str(self.image_dir / image_name), bgr)
 
             video_pts_sec = self.recorded_frames / self.cfg.record_fps
-            planned_epoch = self.start_wall_epoch + video_pts_sec
+            timeline_frame_index = (self.timeline_frame_offset or 0) + self.recorded_frames
+            planned_epoch = self.start_wall_epoch + timeline_frame_index / self.cfg.record_fps
             emit_epoch = time.time()
             record = {
                 "frame_index": self.recorded_frames,
+                "timeline_frame_index": timeline_frame_index,
+                "timeline_offset_frames": self.timeline_frame_offset or 0,
                 "video_pts_sec": round(video_pts_sec, 6),
                 "planned_host_epoch": planned_epoch,
                 "planned_host_utc": utc_iso_from_epoch(planned_epoch, "microseconds"),
@@ -568,6 +893,45 @@ class MultiCameraRecorder(threading.Thread):
                 "placeholder": placeholder,
             }
             self.frame_records.append(record)
+            if self.cfg.enable_depth and self.depth_queue is not None and depth_mm is not None:
+                depth_name = f"camera_{self.info.index:02d}_depth_{self.recorded_frames:08d}.png"
+                depth_path = self.depth_dir / depth_name
+                depth_record = {
+                    "frame_index": self.recorded_frames,
+                    "timeline_frame_index": timeline_frame_index,
+                    "timeline_offset_frames": self.timeline_frame_offset or 0,
+                    "depth_file": str(depth_path),
+                    "video_pts_sec": round(video_pts_sec, 6),
+                    "planned_host_epoch": planned_epoch,
+                    "planned_host_utc": utc_iso_from_epoch(planned_epoch, "microseconds"),
+                    "emit_host_epoch": emit_epoch,
+                    "emit_host_utc": utc_iso_from_epoch(emit_epoch, "microseconds"),
+                    "source_host_epoch": depth_host_epoch,
+                    "source_host_utc": utc_iso_from_epoch(depth_host_epoch, "microseconds") if depth_host_epoch else "",
+                    "source_monotonic_sec": depth_monotonic,
+                    "device_timestamp_us": depth_device_ts_us,
+                    "depth_source_seq": depth_source_seq,
+                    "duplicated": depth_duplicated,
+                    "placeholder": depth_placeholder,
+                    "depth_width": depth_width,
+                    "depth_height": depth_height,
+                    "depth_value_scale": depth_value_scale,
+                    "min_depth_mm": depth_min_mm,
+                    "max_depth_mm": depth_max_mm,
+                    "valid_pixel_ratio": round(depth_valid_ratio, 6),
+                    "queue_size_after_get": "",
+                    "write_start_epoch": "",
+                    "write_end_epoch": "",
+                    "write_latency_ms": "",
+                    "write_ok": "",
+                    "error": "",
+                }
+                try:
+                    self.depth_queue.put({"path": depth_path, "depth": depth_mm, "record": depth_record}, timeout=5)
+                except queue.Full:
+                    self.depth_queue_drops += 1
+                if depth_placeholder:
+                    self.depth_placeholder_frames += 1
             self.recorded_frames += 1
             if duplicated:
                 self.duplicated_frames += 1
@@ -594,6 +958,16 @@ class MultiCameraRecorder(threading.Thread):
             "source_frames": self.source_frames,
             "duplicated_frames": self.duplicated_frames,
             "placeholder_frames": self.placeholder_frames,
+            "depth_enabled": self.cfg.enable_depth,
+            "depth_source_frames": self.depth_source_frames,
+            "depth_saved_frames": self.depth_saved_frames,
+            "depth_placeholder_frames": self.depth_placeholder_frames,
+            "depth_queue_size": self.depth_queue.qsize() if self.depth_queue is not None else 0,
+            "depth_queue_drops": self.depth_queue_drops,
+            "depth_write_errors": self.depth_write_errors,
+            "depth_preview_video_enabled": self.cfg.save_depth_preview_video,
+            "depth_preview_frames": self.depth_preview_frames,
+            "depth_preview_errors": self.depth_preview_errors,
             "duplicate_frame_ratio": round(self.duplicated_frames / self.recorded_frames, 4) if self.recorded_frames else 0.0,
             "source_frame_fps": round(self.source_fps(), 3),
             "record_fps": self.cfg.record_fps,
@@ -606,18 +980,24 @@ class MultiCameraRecorder(threading.Thread):
 
     def metadata(self, final: bool) -> dict[str, Any]:
         return {
-            "schema": "orbbec_multi_rgb_camera_metadata_v1",
+            "schema": "orbbec_multi_rgbd_camera_metadata_v1" if self.cfg.enable_depth else "orbbec_multi_rgb_camera_metadata_v1",
             "final": final,
             "updated_at_utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "device": asdict(self.info),
             "profile": asdict(self.profile) | {"label": self.profile.label},
             "video_path": str(self.video_path),
             "metadata_path": str(self.metadata_path),
+            "depth_enabled": self.cfg.enable_depth,
+            "depth_profile": self.depth_profile,
+            "depth_dir": str(self.depth_dir) if self.cfg.enable_depth else None,
+            "depth_frames_csv": str(self.depth_csv_path) if self.cfg.enable_depth else None,
+            "depth_preview_video_path": str(self.depth_preview_video_path) if self.cfg.enable_depth and self.cfg.save_depth_preview_video else None,
             "start_epoch_ms": int(round(self.start_wall_epoch * 1000)),
             "start_utc": utc_iso_from_epoch(self.start_wall_epoch),
             "recording": self.metrics(),
             "camera_param": self.camera_param,
             "frame_timestamps": list(self.frame_records),
+            "depth_frame_timestamps": list(self.depth_records),
         }
 
     def write_metadata(self, final: bool) -> None:
@@ -674,6 +1054,20 @@ def list_devices() -> None:
             print("    RGB profiles:")
             for profile in profiles:
                 print(f"      - [{profile.profile_index}] {profile.label}")
+            try:
+                depth_profiles = pipe.getStreamProfileList(ob.OB_PY_SENSOR_DEPTH)
+                print("    Depth profiles:")
+                for depth_index in range(depth_profiles.count()):
+                    try:
+                        stream = depth_profiles.getProfile(depth_index).toConcreteStreamProfile(ob.OB_PY_STREAM_VIDEO)
+                        print(
+                            f"      - [{depth_index}] {stream.width()}x{stream.height()} "
+                            f"@ {stream.fps()} FPS ({format_name(stream.format(), ob)})"
+                        )
+                    except Exception:
+                        continue
+            except Exception as exc:
+                print(f"    Depth profiles unavailable: {exc}")
         except Exception as exc:
             print(f"    Failed to query profiles: {exc}")
         finally:
@@ -694,7 +1088,7 @@ def write_session_json(
     final: bool,
 ) -> None:
     data = {
-        "schema": "orbbec_multi_rgb_session_metadata_v1",
+        "schema": "orbbec_multi_rgbd_session_metadata_v1" if cfg.enable_depth else "orbbec_multi_rgb_session_metadata_v1",
         "final": final,
         "session_name": session_name,
         "session_dir": str(session_dir),
@@ -711,6 +1105,12 @@ def write_session_json(
             "max_cameras": cfg.max_cameras,
             "format_name": cfg.format_name,
             "save_images": cfg.save_images,
+            "enable_depth": cfg.enable_depth,
+            "depth_width": cfg.depth_width,
+            "depth_height": cfg.depth_height,
+            "depth_queue_size": cfg.depth_queue_size,
+            "save_depth_preview_video": cfg.save_depth_preview_video,
+            "depth_preview_max_mm": cfg.depth_preview_max_mm,
         },
         "cameras": [
             {
@@ -718,6 +1118,11 @@ def write_session_json(
                 "profile": asdict(rec.profile) | {"label": rec.profile.label},
                 "video_path": str(rec.video_path),
                 "metadata_path": str(rec.metadata_path),
+                "depth_enabled": rec.cfg.enable_depth,
+                "depth_profile": rec.depth_profile,
+                "depth_dir": str(rec.depth_dir) if rec.cfg.enable_depth else None,
+                "depth_frames_csv": str(rec.depth_csv_path) if rec.cfg.enable_depth else None,
+                "depth_preview_video_path": str(rec.depth_preview_video_path) if rec.cfg.enable_depth and rec.cfg.save_depth_preview_video else None,
                 "metrics": rec.metrics(),
             }
             for rec in recorders
@@ -859,6 +1264,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-images", action="store_true")
     parser.add_argument("--exposure", type=int, default=None, help="Fixed color exposure value (0=auto, unset=mid-range).")
     parser.add_argument("--gain", type=int, default=None, help="Fixed color gain value (unset=min).")
+    parser.add_argument("--enable-depth", action="store_true", help="Save synchronized uint16 PNG depth frames next to RGB videos.")
+    parser.add_argument("--depth-resolution", default="auto", help="Depth resolution: auto, 320x200, 640x400, or 1280x800.")
+    parser.add_argument("--depth-queue-size", type=int, default=120, help="Depth frame write queue size.")
+    parser.add_argument("--no-depth-preview-video", action="store_true", help="Do not save the human-viewable pseudo-color depth preview MP4.")
+    parser.add_argument("--depth-preview-max-mm", type=int, default=5000, help="Max depth in millimeters used to colorize the preview video.")
     parser.add_argument("--no-auto-merge", action="store_true", help="Do not auto-create the aligned merged video after recording.")
     parser.add_argument("--merge-mode", choices=("vstack", "hstack"), default="vstack", help="Merged video layout; vstack puts camera_00 above camera_01.")
     parser.add_argument("--merge-tolerance-ms", type=float, default=1.0, help="Timestamp tolerance for frame pairing.")
@@ -878,9 +1288,17 @@ def main() -> int:
         raise ValueError("--duration-sec must be >= 0.")
     if args.camera_fps > 0 and args.record_fps > args.camera_fps:
         raise ValueError("--record-fps cannot exceed --camera-fps.")
+    if args.enable_depth and args.width >= 1920 and args.record_fps > 15:
+        print("[WARN] RGBD 1920-wide recording above 15 FPS is unstable on this dual-camera setup; using --record-fps 15.", file=sys.stderr)
+        args.record_fps = 15
+    depth_width, depth_height = parse_resolution(args.depth_resolution)
+
+    output_dir = args.output_dir
+    if args.enable_depth and output_dir == DEFAULT_OUTPUT_DIR:
+        output_dir = DEFAULT_RGBD_OUTPUT_DIR
 
     cfg = RecorderConfig(
-        output_dir=args.output_dir,
+        output_dir=output_dir,
         prefix=args.prefix,
         width=args.width,
         height=args.height,
@@ -895,6 +1313,12 @@ def main() -> int:
         save_images=args.save_images,
         exposure=args.exposure,
         gain=args.gain,
+        enable_depth=args.enable_depth,
+        depth_width=depth_width,
+        depth_height=depth_height,
+        depth_queue_size=args.depth_queue_size,
+        save_depth_preview_video=not args.no_depth_preview_video,
+        depth_preview_max_mm=args.depth_preview_max_mm,
     )
     session_dir = run_recording(cfg)
     if not args.no_auto_merge:
@@ -910,6 +1334,8 @@ def main() -> int:
             )
             print(f"Merged video: {summary['output_video']}")
             print(f"Alignment CSV: {summary['alignment_csv']}")
+            if summary.get("merged_depth_preview_video"):
+                print(f"Merged depth preview video: {summary['merged_depth_preview_video']}")
             print(
                 f"Matched frames: {summary['matched_frames']}, "
                 f"output_fps={float(summary['output_fps']):.6f}, "

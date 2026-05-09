@@ -49,7 +49,7 @@ def latest_session_dir() -> Path:
     candidates = [
         path
         for path in DEFAULT_RECORDINGS_DIR.iterdir()
-        if path.is_dir() and (path / "session.json").exists() and list(path.glob("camera_*.mp4"))
+        if path.is_dir() and (path / "session.json").exists() and list(path.glob("camera_*_rgb_*.mp4"))
     ]
     if not candidates:
         raise RuntimeError(f"No multi-camera session found in {DEFAULT_RECORDINGS_DIR}")
@@ -57,10 +57,14 @@ def latest_session_dir() -> Path:
 
 
 def find_camera_videos(session_dir: Path) -> list[Path]:
-    videos = sorted(session_dir.glob("camera_*.mp4"), key=camera_sort_key)
+    videos = sorted(session_dir.glob("camera_*_rgb_*.mp4"), key=camera_sort_key)
     if len(videos) != 2:
-        raise RuntimeError(f"Expected exactly 2 camera_*.mp4 files in {session_dir}, found {len(videos)}")
+        raise RuntimeError(f"Expected exactly 2 camera_*_rgb_*.mp4 files in {session_dir}, found {len(videos)}")
     return videos
+
+
+def find_depth_preview_videos(session_dir: Path) -> list[Path]:
+    return sorted(session_dir.glob("camera_*_depth_preview_*.mp4"), key=camera_sort_key)
 
 
 def open_video(path: Path) -> VideoInfo:
@@ -341,6 +345,31 @@ def merge_session(
                 "output_size_bytes": output_path.stat().st_size,
             }
         )
+        depth_preview_videos = find_depth_preview_videos(session_dir)
+        if len(depth_preview_videos) == 2:
+            depth_infos = [open_video(path) for path in depth_preview_videos]
+            if pairs[-1].a_index < depth_infos[0].frame_count and pairs[-1].b_index < depth_infos[1].frame_count:
+                depth_output_path = session_dir / f"{session_dir.name}_depth_preview_{mode}_aligned.mp4"
+                render_video(
+                    a_info=depth_infos[0],
+                    b_info=depth_infos[1],
+                    pairs=pairs,
+                    output_path=depth_output_path,
+                    output_fps=output_fps,
+                    mode=mode,
+                    draw_timestamp=draw_timestamp,
+                )
+                depth_out_info = open_video(depth_output_path)
+                summary.update(
+                    {
+                        "depth_preview_video_a": str(depth_preview_videos[0]),
+                        "depth_preview_video_b": str(depth_preview_videos[1]),
+                        "merged_depth_preview_video": str(depth_output_path),
+                        "merged_depth_preview_frames": depth_out_info.frame_count,
+                        "merged_depth_preview_width": depth_out_info.width,
+                        "merged_depth_preview_height": depth_out_info.height,
+                    }
+                )
     return summary
 
 
@@ -375,6 +404,8 @@ def main() -> int:
         print("dry_run=true; video rendering skipped")
     else:
         print(f"output_video={summary['output_video']}")
+        if summary.get("merged_depth_preview_video"):
+            print(f"merged_depth_preview_video={summary['merged_depth_preview_video']}")
     return 0
 
 

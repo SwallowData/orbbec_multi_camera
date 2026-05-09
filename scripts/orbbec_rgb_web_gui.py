@@ -32,9 +32,13 @@ DEFAULT_SDK_ROOT = (
     / "python3.9"
 )
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "rgb_recordings"
+DEFAULT_RGBD_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "rgbd_recordings"
 INVALID_FILENAME_CHARS = '<>:"/\\|?*'
 CAMERA_RELEASE_GRACE_SEC = 3.0
 SCHEDULE_MIN_LEAD_SEC = 8.0
+PREVIEW_MAX_WIDTH = 640
+PREVIEW_JPEG_QUALITY = 70
+PREVIEW_STREAM_FPS = 8.0
 
 
 def sanitize_filename_prefix(value: Any) -> str:
@@ -189,6 +193,20 @@ def color_frame_to_bgr(frame: Any, ob: Any, width: int, height: int) -> Any:
         bgr = cv2.resize(bgr, (width, height))
     return bgr
 
+
+def encode_preview_jpeg(bgr: Any, max_width: int = PREVIEW_MAX_WIDTH, quality: int = PREVIEW_JPEG_QUALITY) -> bytes | None:
+    import cv2
+
+    if bgr is None:
+        return None
+    frame = bgr
+    height, width = frame.shape[:2]
+    if width > max_width:
+        scale = max_width / width
+        frame = cv2.resize(frame, (max_width, max(1, int(round(height * scale)))), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return encoded.tobytes() if ok else None
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -267,18 +285,16 @@ class CameraWorker(threading.Thread):
             pass
 
     def _preview_encode_loop(self) -> None:
-        import cv2
-
         while not self.stop_event.is_set():
             with self._preview_lock:
                 bgr = self._preview_bgr
             if bgr is not None:
-                ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                if ok:
+                jpeg = encode_preview_jpeg(bgr)
+                if jpeg:
                     with self.latest_cond:
-                        self.latest_jpeg = encoded.tobytes()
+                        self.latest_jpeg = jpeg
                         self.latest_cond.notify_all()
-            self.stop_event.wait(1 / 15)
+            self.stop_event.wait(1 / PREVIEW_STREAM_FPS)
 
     def run(self) -> None:
         import cv2
@@ -747,13 +763,13 @@ class MultiPreviewWorker(threading.Thread):
                     continue
                 self.source_frames += 1
                 now = time.monotonic()
-                if now - self.last_preview_encode_ts < 1 / 15:
+                if now - self.last_preview_encode_ts < 1 / PREVIEW_STREAM_FPS:
                     continue
                 self.last_preview_encode_ts = now
-                ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                if ok:
+                jpeg = encode_preview_jpeg(bgr)
+                if jpeg:
                     with self.latest_cond:
-                        self.latest_jpeg = encoded.tobytes()
+                        self.latest_jpeg = jpeg
                         self.latest_cond.notify_all()
         except Exception as exc:
             self.start_error = str(exc)
@@ -923,6 +939,11 @@ class AppState:
                 "profile": asdict(recorder.profile) | {"label": recorder.profile.label},
                 "video_path": str(recorder.video_path),
                 "metadata_path": str(recorder.metadata_path),
+                "depth_enabled": recorder.cfg.enable_depth,
+                "depth_dir": str(recorder.depth_dir) if recorder.cfg.enable_depth else None,
+                "depth_frames_csv": str(recorder.depth_csv_path) if recorder.cfg.enable_depth else None,
+                "depth_preview_video_path": str(recorder.depth_preview_video_path) if recorder.cfg.enable_depth and recorder.cfg.save_depth_preview_video else None,
+                "depth_profile": recorder.depth_profile,
                 "metrics": recorder.metrics(),
                 "alive": recorder.is_alive(),
             }
@@ -999,6 +1020,7 @@ class AppState:
                         "session_dir": str(session_dir),
                         "output_video": str(output_video),
                         "alignment_csv": str(alignment_csv),
+                        "merged_depth_preview_video": summary.get("merged_depth_preview_video"),
                         "matched_frames": summary.get("matched_frames"),
                         "output_fps": summary.get("output_fps"),
                     },
@@ -1029,6 +1051,8 @@ class AppState:
         output_dir: Path,
         filename_prefix: str = "",
         scheduled_start_epoch_ms: int | None = None,
+        capture_depth: bool = False,
+        depth_resolution: str = "auto",
     ) -> Path:
         import Context
 
@@ -1037,6 +1061,12 @@ class AppState:
             raise ValueError("Recording sample FPS must be positive.")
         if sample_fps > base_profile.fps:
             raise ValueError(f"Recording sample FPS ({sample_fps}) cannot exceed camera FPS ({base_profile.fps}).")
+        requested_sample_fps = sample_fps
+        rgbd_fps_adjusted = False
+        if capture_depth and base_profile.width >= 1920 and sample_fps > 15:
+            sample_fps = 15
+            rgbd_fps_adjusted = True
+        depth_width, depth_height = multi_rec.parse_resolution(depth_resolution if capture_depth else "auto")
 
         if self.multi_recorders and any(rec.is_alive() for rec in self.multi_recorders):
             raise RuntimeError("Multi-camera recording is already running.")
@@ -1059,7 +1089,10 @@ class AppState:
             start_wall_epoch = now_wall + 1.5
         start_monotonic = time.monotonic() + (start_wall_epoch - now_wall)
 
-        safe_prefix = sanitize_filename_prefix(filename_prefix) or "multi_orbbec"
+        if capture_depth and output_dir.resolve() == DEFAULT_OUTPUT_DIR.resolve():
+            output_dir = DEFAULT_RGBD_OUTPUT_DIR
+
+        safe_prefix = sanitize_filename_prefix(filename_prefix) or ("multi_rgbd" if capture_depth else "multi_orbbec")
         session_name = f"{safe_prefix}_{datetime.fromtimestamp(start_wall_epoch).strftime('%Y%m%d_%H%M%S_%f')[:19]}"
         session_dir = output_dir / session_name
         session_dir.mkdir(parents=True, exist_ok=False)
@@ -1080,6 +1113,12 @@ class AppState:
             save_images=False,
             exposure=None,
             gain=None,
+            enable_depth=capture_depth,
+            depth_width=depth_width,
+            depth_height=depth_height,
+            depth_queue_size=120,
+            save_depth_preview_video=True,
+            depth_preview_max_mm=5000,
         )
 
         last_error: Exception | None = None
@@ -1150,6 +1189,10 @@ class AppState:
                         "camera_count": len(recorders),
                         "scheduled_start_epoch_ms": scheduled_start_epoch_ms,
                         "start_attempt": attempt + 1,
+                        "requested_sample_fps": requested_sample_fps,
+                        "effective_sample_fps": sample_fps,
+                        "rgbd_fps_adjusted": rgbd_fps_adjusted,
+                        "depth_resolution": depth_resolution if capture_depth else "auto",
                     },
                 )
                 return session_dir
@@ -1293,6 +1336,12 @@ class AppState:
                 "source_frame_fps": first_metrics.get("source_frame_fps", 0.0),
                 "duplicate_frame_ratio": first_metrics.get("duplicate_frame_ratio", 0.0),
                 "duplicated_frame_count": sum(int(item["metrics"].get("duplicated_frames") or 0) for item in multi_cameras),
+                "depth_enabled": any(bool(item["metrics"].get("depth_enabled")) for item in multi_cameras),
+                "depth_saved_frame_count": sum(int(item["metrics"].get("depth_saved_frames") or 0) for item in multi_cameras),
+                "depth_source_frame_count": sum(int(item["metrics"].get("depth_source_frames") or 0) for item in multi_cameras),
+                "depth_preview_frame_count": sum(int(item["metrics"].get("depth_preview_frames") or 0) for item in multi_cameras),
+                "depth_queue_size": sum(int(item["metrics"].get("depth_queue_size") or 0) for item in multi_cameras),
+                "depth_write_errors": sum(int(item["metrics"].get("depth_write_errors") or 0) for item in multi_cameras),
                 "max_repeated_source_run": 0,
                 "recording_started_host_epoch_ms": int(round(multi_start_wall_epoch * 1000)) if multi_start_wall_epoch else 0,
                 "recording_started_host_utc_ms": datetime.fromtimestamp(multi_start_wall_epoch, tz=timezone.utc).isoformat(timespec="milliseconds") if multi_start_wall_epoch else "",
@@ -1321,6 +1370,7 @@ class AppState:
         return {
             "profiles": [asdict(profile) | {"label": profile.label, "resolution": profile.resolution} for profile in self.profiles],
             "default_output_dir": str(DEFAULT_OUTPUT_DIR),
+            "default_rgbd_output_dir": str(DEFAULT_RGBD_OUTPUT_DIR),
             "profile_load_error": self.profile_load_error,
             "running": running,
             "recording": recording,
@@ -1595,6 +1645,9 @@ HTML = r"""<!doctype html>
         <label><input id="multi-camera" type="checkbox" checked style="width:auto;height:auto;margin-right:8px;" />多路录制：保存全部已连接相机</label>
       </div>
       <div class="field">
+        <label><input id="capture-depth" type="checkbox" style="width:auto;height:auto;margin-right:8px;" />采集深度数据（RGBD MVP，uint16 PNG）</label>
+      </div>
+      <div class="field">
         <label for="scheduled-start">定时开始时间</label>
         <input id="scheduled-start" type="datetime-local" step="0.001" />
       </div>
@@ -1621,6 +1674,7 @@ HTML = r"""<!doctype html>
     const outputDirEl = el("output-dir");
     const filenamePrefixEl = el("filename-prefix");
     const multiCameraEl = el("multi-camera");
+    const captureDepthEl = el("capture-depth");
     const scheduledStartEl = el("scheduled-start");
     const statusEl = el("status");
     const streamEl = el("stream");
@@ -1821,6 +1875,7 @@ HTML = r"""<!doctype html>
         `视频时间: ${fmt(metrics.video_elapsed_sec || 0, 3)} s`,
         `时间偏差(墙钟-视频): ${fmt(metrics.time_drift_sec || 0, 3)} s`,
         `已写帧数: ${state.recorded_frames || 0}`,
+        metrics.depth_enabled ? `深度保存: ${metrics.depth_saved_frame_count || 0} / 源帧 ${metrics.depth_source_frame_count || 0} / 彩色视频帧 ${metrics.depth_preview_frame_count || 0} / 队列 ${metrics.depth_queue_size || 0}` : "",
       ];
       if (rgb && rgb.width) lines.push(`RGB内参: fx=${fmt(rgb.fx, 3)}, fy=${fmt(rgb.fy, 3)}, cx=${fmt(rgb.cx, 3)}, cy=${fmt(rgb.cy, 3)}, ${rgb.width}x${rgb.height}`);
       if (state.recording_path) lines.push(`输出文件: ${state.recording_path}`);
@@ -1833,8 +1888,12 @@ HTML = r"""<!doctype html>
           const m = cam.metrics || {};
           const dev = cam.device || {};
           lines.push(`相机${idx}: ${dev.uid || dev.serial || ""} 帧=${m.recorded_frames || 0} 源帧=${m.source_frames || 0} 补帧=${m.duplicated_frames || 0}`);
+          if (m.depth_enabled) lines.push(`  深度: 保存=${m.depth_saved_frames || 0} 源帧=${m.depth_source_frames || 0} 预览视频帧=${m.depth_preview_frames || 0} 队列=${m.depth_queue_size || 0} 错误=${m.depth_write_errors || 0}`);
           if (cam.video_path) lines.push(`  视频: ${cam.video_path}`);
           if (cam.metadata_path) lines.push(`  源信息JSON: ${cam.metadata_path}`);
+          if (cam.depth_dir) lines.push(`  深度PNG目录: ${cam.depth_dir}`);
+          if (cam.depth_frames_csv) lines.push(`  深度CSV: ${cam.depth_frames_csv}`);
+          if (cam.depth_preview_video_path) lines.push(`  深度彩色视频: ${cam.depth_preview_video_path}`);
         });
       }
       if (state.last_event) lines.push(`最近事件: ${state.last_event}`);
@@ -1843,6 +1902,7 @@ HTML = r"""<!doctype html>
         lines.push(`自动合并: ${mergeNames[state.merge_status] || state.merge_status}`);
         if (state.merge_session_dir) lines.push(`合并Session: ${state.merge_session_dir}`);
         if (state.merged_video_path) lines.push(`合并视频: ${state.merged_video_path}`);
+        if (state.merge_summary && state.merge_summary.merged_depth_preview_video) lines.push(`合并深度彩色视频: ${state.merge_summary.merged_depth_preview_video}`);
         if (state.merge_alignment_csv) lines.push(`合并CSV: ${state.merge_alignment_csv}`);
         if (state.merge_summary && state.merge_summary.matched_frames) {
           lines.push(`合并帧数: ${state.merge_summary.matched_frames}, FPS: ${fmt(state.merge_summary.output_fps || 0, 2)}`);
@@ -1908,7 +1968,8 @@ HTML = r"""<!doctype html>
         output_dir: outputDirEl.value,
         filename_prefix: filenamePrefixEl.value,
         scheduled_start_epoch_ms: scheduledEpochMs,
-        multi_camera: multiCameraEl.checked,
+        multi_camera: Boolean((captureDepthEl && captureDepthEl.checked) || multiCameraEl.checked),
+        capture_depth: captureDepthEl ? captureDepthEl.checked : false,
       });
       if (multiCameraEl.checked) {
         streamEl.removeAttribute("src");
@@ -1941,6 +2002,13 @@ HTML = r"""<!doctype html>
     resolutionEl.addEventListener("change", updateControlsFromProfiles);
     cameraFpsEl.addEventListener("change", updateControlsFromProfiles);
     formatEl.addEventListener("change", updateControlsFromProfiles);
+    if (captureDepthEl) captureDepthEl.addEventListener("change", () => {
+      if (captureDepthEl.checked && state.default_rgbd_output_dir && (!outputDirEl.value || outputDirEl.value === state.default_output_dir)) {
+        outputDirEl.value = state.default_rgbd_output_dir;
+      }
+      if (captureDepthEl.checked) multiCameraEl.checked = true;
+      setStatus();
+    });
     el("reload-profiles-btn").addEventListener("click", () => runAction(reloadProfiles));
     el("preview-btn").addEventListener("click", () => runAction(startPreview));
     el("record-btn").addEventListener("click", () => runAction(() => startRecording()));
@@ -2198,6 +2266,18 @@ HTML = r"""<!doctype html>
         <label class="check"><input id="multi-camera" type="checkbox" checked />多路录制：保存全部已连接相机</label>
       </div>
       <div class="field">
+        <label class="check"><input id="capture-depth" type="checkbox" />采集深度数据（RGBD MVP，uint16 PNG）</label>
+      </div>
+      <div class="field">
+        <label for="depth-resolution">深度分辨率</label>
+        <select id="depth-resolution">
+          <option value="320x200" selected>320x200（默认，最稳）</option>
+          <option value="640x400">640x400（中等）</option>
+          <option value="1280x800">1280x800（高负载）</option>
+          <option value="auto">自动（按 FPS 选最轻量）</option>
+        </select>
+      </div>
+      <div class="field">
         <label for="scheduled-start">定时开始时间</label>
         <input id="scheduled-start" type="datetime-local" step="0.001" />
       </div>
@@ -2225,6 +2305,8 @@ HTML = r"""<!doctype html>
     const outputDirEl = el("output-dir");
     const filenamePrefixEl = el("filename-prefix");
     const multiCameraEl = el("multi-camera");
+    const captureDepthEl = el("capture-depth");
+    const depthResolutionEl = el("depth-resolution");
     const scheduledStartEl = el("scheduled-start");
     const statusEl = el("status");
     const streamEl = el("stream");
@@ -2295,10 +2377,33 @@ HTML = r"""<!doctype html>
       applyButtonState();
     }
 
+    function selectOptionIfAvailable(select, value) {
+      if ([...select.options].some((option) => option.value === String(value))) {
+        select.value = String(value);
+        return true;
+      }
+      return false;
+    }
+
+    function applyRgbdDefaults() {
+      if (!captureDepthEl || !captureDepthEl.checked || !profiles.length) return;
+      selectOptionIfAvailable(resolutionEl, "1280x720");
+      updateControlsFromProfiles();
+      selectOptionIfAvailable(cameraFpsEl, "30");
+      updateControlsFromProfiles();
+      selectOptionIfAvailable(formatEl, "MJPG");
+      updateControlsFromProfiles();
+      selectOptionIfAvailable(sampleFpsEl, "30");
+      if (depthResolutionEl) selectOptionIfAvailable(depthResolutionEl, "320x200");
+      if (resolutionEl.value === "1920x1080") selectOptionIfAvailable(sampleFpsEl, "15");
+      applyButtonState();
+    }
+
     function applyButtonState() {
       const isRecording = Boolean(state.recording);
       const isRunning = Boolean(state.running);
       const hasProfile = profiles.length > 0 && selectedProfile();
+      if (depthResolutionEl) depthResolutionEl.disabled = !captureDepthEl.checked || isRecording || busy;
       buttonIds.forEach((id) => { el(id).disabled = busy; });
       if (busy) return;
       el("reload-profiles-btn").disabled = isRecording || isRunning;
@@ -2400,6 +2505,7 @@ HTML = r"""<!doctype html>
         `视频时间: ${fmt(metrics.video_elapsed_sec || 0, 3)} s`,
         `时间偏差(墙钟-视频): ${fmt(metrics.time_drift_sec || 0, 3)} s`,
         `已写帧数: ${state.recorded_frames || 0}`,
+        metrics.depth_enabled ? `深度保存: ${metrics.depth_saved_frame_count || 0} / 源帧 ${metrics.depth_source_frame_count || 0} / 彩色视频帧 ${metrics.depth_preview_frame_count || 0} / 队列 ${metrics.depth_queue_size || 0}` : "",
       ];
       if (rgb && rgb.width) lines.push(`RGB内参: fx=${fmt(rgb.fx, 3)}, fy=${fmt(rgb.fy, 3)}, cx=${fmt(rgb.cx, 3)}, cy=${fmt(rgb.cy, 3)}, ${rgb.width}x${rgb.height}`);
       if (state.recording_path) lines.push(`输出文件: ${state.recording_path}`);
@@ -2412,8 +2518,12 @@ HTML = r"""<!doctype html>
           const m = cam.metrics || {};
           const dev = cam.device || {};
           lines.push(`相机${idx}: ${dev.uid || dev.serial || ""} 写入=${m.recorded_frames || 0} 源帧=${m.source_frames || 0} 补帧=${m.duplicated_frames || 0}`);
+          if (m.depth_enabled) lines.push(`  深度: 保存=${m.depth_saved_frames || 0} 源帧=${m.depth_source_frames || 0} 预览视频帧=${m.depth_preview_frames || 0} 队列=${m.depth_queue_size || 0} 错误=${m.depth_write_errors || 0}`);
           if (cam.video_path) lines.push(`  视频: ${cam.video_path}`);
           if (cam.metadata_path) lines.push(`  源信息JSON: ${cam.metadata_path}`);
+          if (cam.depth_dir) lines.push(`  深度PNG目录: ${cam.depth_dir}`);
+          if (cam.depth_frames_csv) lines.push(`  深度CSV: ${cam.depth_frames_csv}`);
+          if (cam.depth_preview_video_path) lines.push(`  深度彩色视频: ${cam.depth_preview_video_path}`);
           if (m.error) lines.push(`  错误: ${m.error}`);
         });
       }
@@ -2424,6 +2534,7 @@ HTML = r"""<!doctype html>
         lines.push(`自动合并: ${mergeNames[state.merge_status] || state.merge_status}`);
         if (state.merge_session_dir) lines.push(`合并Session: ${state.merge_session_dir}`);
         if (state.merged_video_path) lines.push(`合并视频: ${state.merged_video_path}`);
+        if (state.merge_summary && state.merge_summary.merged_depth_preview_video) lines.push(`合并深度彩色视频: ${state.merge_summary.merged_depth_preview_video}`);
         if (state.merge_alignment_csv) lines.push(`合并CSV: ${state.merge_alignment_csv}`);
         if (state.merge_summary && state.merge_summary.matched_frames) {
           lines.push(`合并帧数: ${state.merge_summary.matched_frames}, FPS: ${fmt(state.merge_summary.output_fps || 0, 2)}`);
@@ -2485,7 +2596,9 @@ HTML = r"""<!doctype html>
         output_dir: outputDirEl.value.trim(),
         filename_prefix: filenamePrefixEl.value,
         scheduled_start_epoch_ms: scheduledEpochMs,
-        multi_camera: multiCameraEl.checked,
+        multi_camera: Boolean((captureDepthEl && captureDepthEl.checked) || multiCameraEl.checked),
+        capture_depth: captureDepthEl ? captureDepthEl.checked : false,
+        depth_resolution: depthResolutionEl ? depthResolutionEl.value : "auto",
       };
     }
 
@@ -2548,6 +2661,15 @@ HTML = r"""<!doctype html>
     cameraFpsEl.addEventListener("change", updateControlsFromProfiles);
     formatEl.addEventListener("change", updateControlsFromProfiles);
     multiCameraEl.addEventListener("change", () => setStatus());
+    if (captureDepthEl) captureDepthEl.addEventListener("change", () => {
+      if (captureDepthEl.checked && state.default_rgbd_output_dir && (!outputDirEl.value || outputDirEl.value === state.default_output_dir)) {
+        outputDirEl.value = state.default_rgbd_output_dir;
+      }
+      if (captureDepthEl.checked) multiCameraEl.checked = true;
+      applyRgbdDefaults();
+      setStatus();
+    });
+    if (depthResolutionEl) depthResolutionEl.addEventListener("change", () => setStatus());
     el("reload-profiles-btn").addEventListener("click", () => runAction(reloadProfiles));
     el("preview-btn").addEventListener("click", () => runAction(startPreview));
     el("record-btn").addEventListener("click", () => runAction(() => startRecording()));
@@ -2654,13 +2776,18 @@ class RequestHandler(BaseHTTPRequestHandler):
                     scheduled_start_epoch_ms = None
                     if scheduled_value not in (None, ""):
                         scheduled_start_epoch_ms = int(scheduled_value)
-                    if payload.get("multi_camera", False):
+                    capture_depth = bool(payload.get("capture_depth", False))
+                    depth_resolution = str(payload.get("depth_resolution") or "auto")
+                    use_multi_camera = bool(payload.get("multi_camera", False) or capture_depth)
+                    if use_multi_camera:
                         path_out = self.state.start_multi_recording(
                             int(payload["profile_index"]),
                             int(payload["sample_fps"]),
                             output_dir,
                             str(payload.get("filename_prefix") or ""),
                             scheduled_start_epoch_ms,
+                            capture_depth,
+                            depth_resolution,
                         )
                     else:
                         path_out = self.state.start_recording(
@@ -2686,8 +2813,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
     def stream_mjpeg(self) -> None:
-        import cv2
-
         self.send_response(HTTPStatus.OK)
         self.send_header("Cache-Control", "no-cache, private")
         self.send_header("Pragma", "no-cache")
@@ -2704,11 +2829,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if bgr is None:
                     time.sleep(0.05)
                     continue
-                ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                if not ok:
+                jpeg = encode_preview_jpeg(bgr)
+                if not jpeg:
                     time.sleep(0.05)
                     continue
-                jpeg = encoded.tobytes()
                 try:
                     self.wfile.write(b"--frame\r\n")
                     self.wfile.write(b"Content-Type: image/jpeg\r\n")
@@ -2717,7 +2841,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b"\r\n")
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     break
-                time.sleep(0.05)
+                time.sleep(1 / PREVIEW_STREAM_FPS)
                 continue
 
             worker = self.state.worker
@@ -2738,8 +2862,6 @@ class RequestHandler(BaseHTTPRequestHandler):
                 break
 
     def stream_multi_mjpeg(self, camera_index: int) -> None:
-        import cv2
-
         self.send_response(HTTPStatus.OK)
         self.send_header("Cache-Control", "no-cache, private")
         self.send_header("Pragma", "no-cache")
@@ -2757,15 +2879,18 @@ class RequestHandler(BaseHTTPRequestHandler):
             jpeg = None
             if latest_cond is not None:
                 with latest_cond:
-                    latest_cond.wait(timeout=1)
+                    latest_cond.wait(timeout=0.15)
                     jpeg = getattr(source, "latest_jpeg", None)
-            else:
-                with source.lock:
-                    bgr = source.latest_bgr.copy() if source.latest_bgr is not None else None
+            if not jpeg:
+                source_lock = getattr(source, "lock", None)
+                if source_lock is None:
+                    bgr = None
+                else:
+                    with source_lock:
+                        latest_bgr = getattr(source, "latest_bgr", None)
+                        bgr = latest_bgr.copy() if latest_bgr is not None else None
                 if bgr is not None:
-                    ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                    if ok:
-                        jpeg = encoded.tobytes()
+                    jpeg = encode_preview_jpeg(bgr)
             if not jpeg:
                 time.sleep(0.05)
                 continue
@@ -2777,6 +2902,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b"\r\n")
             except (BrokenPipeError, ConnectionResetError, OSError):
                 break
+            time.sleep(1 / PREVIEW_STREAM_FPS)
 
 
 def parse_args() -> argparse.Namespace:
