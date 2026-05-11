@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -220,23 +221,26 @@ def render_video(
     current_a = 0
     current_b = 0
     try:
-        for pair in pairs:
-            ok_a, a_frame, current_a = seek_or_read(cap_a, current_a, pair.a_index)
-            ok_b, b_frame, current_b = seek_or_read(cap_b, current_b, pair.b_index)
-            if not ok_a or a_frame is None:
-                raise RuntimeError(f"Failed to read frame {pair.a_index} from {a_info.path}")
-            if not ok_b or b_frame is None:
-                raise RuntimeError(f"Failed to read frame {pair.b_index} from {b_info.path}")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for pair in pairs:
+                future_a = pool.submit(seek_or_read, cap_a, current_a, pair.a_index)
+                future_b = pool.submit(seek_or_read, cap_b, current_b, pair.b_index)
+                ok_a, a_frame, current_a = future_a.result()
+                ok_b, b_frame, current_b = future_b.result()
+                if not ok_a or a_frame is None:
+                    raise RuntimeError(f"Failed to read frame {pair.a_index} from {a_info.path}")
+                if not ok_b or b_frame is None:
+                    raise RuntimeError(f"Failed to read frame {pair.b_index} from {b_info.path}")
 
-            fused = fuse_frames(a_frame, b_frame, mode)
-            if draw_timestamp:
-                draw_label(fused, f"t={pair.timestamp_ms:.3f} ms | A#{pair.a_index} B#{pair.b_index} | d={pair.delta_ms:+.3f} ms")
-            if writer is None:
-                height, width = fused.shape[:2]
-                writer = cv2.VideoWriter(str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), output_fps, (width, height))
-                if not writer.isOpened():
-                    raise RuntimeError(f"Cannot open output video writer: {output_path}")
-            writer.write(fused)
+                fused = fuse_frames(a_frame, b_frame, mode)
+                if draw_timestamp:
+                    draw_label(fused, f"t={pair.timestamp_ms:.3f} ms | A#{pair.a_index} B#{pair.b_index} | d={pair.delta_ms:+.3f} ms")
+                if writer is None:
+                    height, width = fused.shape[:2]
+                    writer = cv2.VideoWriter(str(output_path), cv2.VideoWriter_fourcc(*"mp4v"), output_fps, (width, height))
+                    if not writer.isOpened():
+                        raise RuntimeError(f"Cannot open output video writer: {output_path}")
+                writer.write(fused)
     finally:
         cap_a.release()
         cap_b.release()
