@@ -10,6 +10,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 import webbrowser
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -603,6 +604,9 @@ class CameraWorker(threading.Thread):
                     "metrics": metrics,
                 },
             )
+        if self._preview_thread is not None:
+            self._preview_thread.join(timeout=1)
+            self._preview_thread = None
 
     def target_frame_count_unlocked(self, now: float, final: bool = False) -> int:
         if not self.recording_started_at or self.recording_fps <= 0:
@@ -940,6 +944,8 @@ class AppState:
                 "video_path": str(recorder.video_path),
                 "metadata_path": str(recorder.metadata_path),
                 "depth_enabled": recorder.cfg.enable_depth,
+                "depth_requested": recorder.cfg.enable_depth or bool(recorder.depth_unavailable_reason),
+                "depth_unavailable_reason": recorder.depth_unavailable_reason,
                 "depth_dir": str(recorder.depth_dir) if recorder.cfg.enable_depth else None,
                 "depth_frames_csv": str(recorder.depth_csv_path) if recorder.cfg.enable_depth else None,
                 "depth_preview_video_path": str(recorder.depth_preview_video_path) if recorder.cfg.enable_depth and recorder.cfg.save_depth_preview_video else None,
@@ -1141,6 +1147,8 @@ class AppState:
                 for index in range(device_count):
                     device = device_list.getDevice(index)
                     info = multi_rec.device_info_from_list(device_list, index)
+                    recorder_cfg = cfg
+                    depth_unavailable_reason = ""
                     selected_profile = multi_rec.ColorProfile(
                         profile_index=base_profile.index,
                         width=base_profile.width,
@@ -1154,11 +1162,12 @@ class AppState:
                             device=device,
                             info=info,
                             profile=selected_profile,
-                            cfg=cfg,
+                            cfg=recorder_cfg,
                             session_dir=session_dir,
                             session_name=session_name,
                             start_wall_epoch=start_wall_epoch,
                             start_monotonic=start_monotonic,
+                            depth_unavailable_reason=depth_unavailable_reason,
                         )
                     )
 
@@ -1889,6 +1898,9 @@ HTML = r"""<!doctype html>
           const dev = cam.device || {};
           lines.push(`相机${idx}: ${dev.uid || dev.serial || ""} 帧=${m.recorded_frames || 0} 源帧=${m.source_frames || 0} 补帧=${m.duplicated_frames || 0}`);
           if (m.depth_enabled) lines.push(`  深度: 保存=${m.depth_saved_frames || 0} 源帧=${m.depth_source_frames || 0} 预览视频帧=${m.depth_preview_frames || 0} 队列=${m.depth_queue_size || 0} 错误=${m.depth_write_errors || 0}`);
+          if (!m.depth_enabled && (m.depth_requested || cam.depth_requested) && (m.depth_unavailable_reason || cam.depth_unavailable_reason)) {
+            lines.push(`  深度: 不可用，已仅录RGB (${m.depth_unavailable_reason || cam.depth_unavailable_reason})`);
+          }
           if (cam.video_path) lines.push(`  视频: ${cam.video_path}`);
           if (cam.metadata_path) lines.push(`  源信息JSON: ${cam.metadata_path}`);
           if (cam.depth_dir) lines.push(`  深度PNG目录: ${cam.depth_dir}`);
@@ -2519,6 +2531,9 @@ HTML = r"""<!doctype html>
           const dev = cam.device || {};
           lines.push(`相机${idx}: ${dev.uid || dev.serial || ""} 写入=${m.recorded_frames || 0} 源帧=${m.source_frames || 0} 补帧=${m.duplicated_frames || 0}`);
           if (m.depth_enabled) lines.push(`  深度: 保存=${m.depth_saved_frames || 0} 源帧=${m.depth_source_frames || 0} 预览视频帧=${m.depth_preview_frames || 0} 队列=${m.depth_queue_size || 0} 错误=${m.depth_write_errors || 0}`);
+          if (!m.depth_enabled && (m.depth_requested || cam.depth_requested) && (m.depth_unavailable_reason || cam.depth_unavailable_reason)) {
+            lines.push(`  深度: 不可用，已仅录RGB (${m.depth_unavailable_reason || cam.depth_unavailable_reason})`);
+          }
           if (cam.video_path) lines.push(`  视频: ${cam.video_path}`);
           if (cam.metadata_path) lines.push(`  源信息JSON: ${cam.metadata_path}`);
           if (cam.depth_dir) lines.push(`  深度PNG目录: ${cam.depth_dir}`);
@@ -2810,7 +2825,14 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if locked:
                     self.state.operation_lock.release()
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+            self.send_json(
+                {
+                    "ok": False,
+                    "error": str(exc),
+                    "traceback": traceback.format_exc(),
+                },
+                status=HTTPStatus.BAD_REQUEST,
+            )
 
     def stream_mjpeg(self) -> None:
         self.send_response(HTTPStatus.OK)
@@ -2925,6 +2947,7 @@ def main() -> int:
 
         state = AppState()
         RequestHandler.state = state
+        ThreadingHTTPServer.allow_reuse_address = True
         server = ThreadingHTTPServer((args.host, args.port), RequestHandler)
         url = f"http://{args.host}:{args.port}/"
         print(f"Orbbec RGB Recorder GUI: {url}")
